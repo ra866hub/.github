@@ -45,7 +45,7 @@ jobs:
           }
           Rules:
           - Only include comments on lines that were added or modified in pr.diff (new-file line numbers).
-          - Output ONLY valid JSON in review.json (no markdown fences)." --model "Gemini Helium (Medium)" > agy_stdout.txt
+          - Output ONLY valid JSON in review.json (no markdown fences)." --model "Gemini Helium (Medium)" --dangerously-skip-permissions > agy_stdout.txt
 
           if [ ! -s review.json ]; then
             echo "review.json was not created or is empty" >&2
