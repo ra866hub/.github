@@ -25,28 +25,75 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
             git diff origin/${{ github.base_ref }} HEAD > pr.diff
+            git diff --name-only origin/${{ github.base_ref }} HEAD > changed_files.txt
           else
             git diff HEAD~1 HEAD > pr.diff
+            git diff --name-only HEAD~1 HEAD > changed_files.txt
           fi
 
-          REVIEW_OUTPUT=$(agy -p "Read pr.diff in the current directory and review the changes for bugs, security issues, and maintainability. Be concise and actionable." --model "Gemini Helium (Medium)")
+          agy -p "You are a senior code reviewer. Review every changed file listed in changed_files.txt using pr.diff and the workspace files.
+          Write a valid JSON file named review.json in the current directory with this exact schema:
+          {
+            \"summary\": \"Concise overall review summary covering bugs, security, and maintainability.\",
+            \"comments\": [
+              {
+                \"path\": \"relative/path/to/file\",
+                \"line\": 42,
+                \"body\": \"Specific issue or improvement suggestion for this line.\"
+              }
+            ]
+          }
+          Rules:
+          - Only include comments on lines that were added or modified in pr.diff (new-file line numbers).
+          - Output ONLY valid JSON in review.json (no markdown fences)." --model "Gemini Helium (Medium)" > agy_stdout.txt
 
-          echo "$REVIEW_OUTPUT" > review_comment.md
+          if [ ! -s review.json ]; then
+            echo "review.json was not created or is empty" >&2
+            cat agy_stdout.txt >&2
+            exit 1
+          fi
 
       - name: Post Review Comment
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const body = `### Antigravity Automated Review\n\n${fs.readFileSync('review_comment.md', 'utf8')}`;
+            const raw = fs.readFileSync('review.json', 'utf8').trim();
+            const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/, '').trim();
+            const review = JSON.parse(cleaned);
+            const summary = `### Antigravity Automated Review\n\n${review.summary || 'No summary provided.'}`;
+            const comments = Array.isArray(review.comments)
+              ? review.comments.filter(c => c && c.path && Number.isInteger(c.line) && c.line > 0 && c.body)
+              : [];
+
             if (context.eventName === 'pull_request') {
-              await github.rest.issues.createComment({
-                issue_number: context.payload.pull_request.number,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                body
-              });
+              try {
+                await github.rest.pulls.createReview({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: context.payload.pull_request.number,
+                  event: 'COMMENT',
+                  body: summary,
+                  comments: comments.map(c => ({
+                    path: c.path,
+                    line: c.line,
+                    side: 'RIGHT',
+                    body: c.body
+                  }))
+                });
+              } catch (err) {
+                const details = comments.map(c => `- **${c.path}:${c.line}**: ${c.body}`).join('\n');
+                const fallbackBody = details ? `${summary}\n\n#### File Comments\n${details}` : summary;
+                await github.rest.issues.createComment({
+                  issue_number: context.payload.pull_request.number,
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  body: fallbackBody
+                });
+              }
             } else {
+              const details = comments.map(c => `- **${c.path}:${c.line}**: ${c.body}`).join('\n');
+              const body = details ? `${summary}\n\n#### File Comments\n${details}` : summary;
               await github.rest.repos.createCommitComment({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
