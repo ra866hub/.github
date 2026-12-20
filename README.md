@@ -14,6 +14,6 @@ on:
 
 jobs:
   call-review:
-    uses: ra866hub/agy-viewer/.github/workflows/agy-review.yml@main
+    uses: ra866hub/.github/.github/workflows/agy-review.yml@main
     secrets: inherit
 ```
