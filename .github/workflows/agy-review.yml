@@ -24,14 +24,12 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            DIFF=$(git diff origin/${{ github.base_ref }} HEAD)
+            git diff origin/${{ github.base_ref }} HEAD > pr.diff
           else
-            DIFF=$(git diff HEAD~1 HEAD)
+            git diff HEAD~1 HEAD > pr.diff
           fi
 
-          REVIEW_OUTPUT=$(agy -p "Review the following git diff for bugs, security issues, and maintainability. Be concise and actionable:
-
-          $DIFF" --model gemini-4-helium --effort medium --mode auto)
+          REVIEW_OUTPUT=$(agy -p "Read pr.diff in the current directory and review the changes for bugs, security issues, and maintainability. Be concise and actionable." --model gemini-4-helium --effort medium)
 
           echo "$REVIEW_OUTPUT" > review_comment.md
 
