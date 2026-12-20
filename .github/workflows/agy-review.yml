@@ -17,34 +17,41 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Run Headless Antigravity Review
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff origin/${{ github.base_ref }} HEAD > pr.diff
-            git diff --name-only origin/${{ github.base_ref }} HEAD > changed_files.txt
+            git fetch origin "${{ github.base_ref }}" --depth=1 || true
+            git diff "origin/${{ github.base_ref }}...HEAD" > pr.diff
+            git diff --name-only "origin/${{ github.base_ref }}...HEAD" > changed_files.txt
           else
             git diff HEAD~1 HEAD > pr.diff
             git diff --name-only HEAD~1 HEAD > changed_files.txt
           fi
 
-          agy -p "You are a senior code reviewer. Review every changed file listed in changed_files.txt using pr.diff and the workspace files.
+          agy -p "You are a senior code reviewer (similar to CodeRabbit). Review every changed file listed in changed_files.txt using pr.diff and the workspace files.
           Write a valid JSON file named review.json in the current directory with this exact schema:
           {
             \"summary\": \"Concise overall review summary covering bugs, security, and maintainability.\",
             \"comments\": [
               {
                 \"path\": \"relative/path/to/file\",
+                \"start_line\": 40,
                 \"line\": 42,
-                \"body\": \"Specific issue or improvement suggestion for this line.\"
+                \"severity\": \"critical | major | minor | nitpick\",
+                \"body\": \"Specific issue or improvement suggestion for these lines.\",
+                \"suggestion\": \"Optional exact replacement code for lines start_line..line (or just line if single-line). Omit or set to empty string if no direct code edit is proposed.\"
               }
             ]
           }
           Rules:
-          - Only include comments on lines that were added or modified in pr.diff (new-file line numbers).
+          - Only include comments on lines that appear in pr.diff (added '+' or context ' ' lines on the new-file side, using exact new-file line numbers).
+          - Set start_line ONLY for multi-line comments where start_line < line and both lines are inside the same diff hunk; otherwise omit start_line or set it equal to line.
+          - When proposing a concrete fix, put the exact drop-in replacement lines in \"suggestion\" (raw code only, NO markdown code fences, matching the file's exact indentation) so GitHub renders a one-click Commit Suggestion button.
+          - Focus on real bugs, security issues, logic errors, and meaningful maintainability improvements. Skip trivial praise.
           - Output ONLY valid JSON in review.json (no markdown fences)." --model "Gemini Helium (Medium)" --dangerously-skip-permissions > agy_stdout.txt
 
           if [ ! -s review.json ]; then
@@ -58,46 +65,305 @@ jobs:
         with:
           script: |
             const fs = require('fs');
+            const MARKER = '<!-- agy-review -->';
+            const HEADER = '### Antigravity Automated Review';
+
             const raw = fs.readFileSync('review.json', 'utf8').trim();
             const cleaned = raw.replace(/^```json\s*/i, '').replace(/```$/, '').trim();
             const review = JSON.parse(cleaned);
-            const summary = `### Antigravity Automated Review\n\n${review.summary || 'No summary provided.'}`;
-            const comments = Array.isArray(review.comments)
-              ? review.comments.filter(c => c && c.path && Number.isInteger(c.line) && c.line > 0 && c.body)
+            const diffText = fs.existsSync('pr.diff') ? fs.readFileSync('pr.diff', 'utf8') : '';
+
+            // Parse pr.diff to map each file path to valid RIGHT-side line numbers and diff positions.
+            const validLinesByFile = new Map();
+            const diffPosByFile = new Map();
+            const hunksByFile = new Map();
+            let currentFile = null;
+            let rightLine = 0;
+            let diffPos = 0;
+            let currentHunk = null;
+
+            for (const line of diffText.split('\n')) {
+              if (line.startsWith('diff --git ')) {
+                currentFile = null;
+                diffPos = 0;
+                currentHunk = null;
+                continue;
+              }
+              if (line.startsWith('+++ b/')) {
+                currentFile = line.slice(6).trim();
+                if (!validLinesByFile.has(currentFile)) validLinesByFile.set(currentFile, new Set());
+                if (!diffPosByFile.has(currentFile)) diffPosByFile.set(currentFile, new Map());
+                if (!hunksByFile.has(currentFile)) hunksByFile.set(currentFile, []);
+                continue;
+              }
+              if (line.startsWith('+++ /dev/null')) {
+                currentFile = null;
+                continue;
+              }
+              if (!currentFile) continue;
+
+              const hunkMatch = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/);
+              if (hunkMatch) {
+                rightLine = parseInt(hunkMatch[1], 10);
+                diffPos += 1;
+                currentHunk = new Set();
+                hunksByFile.get(currentFile).push(currentHunk);
+                continue;
+              }
+              if (diffPos === 0) continue;
+
+              if (line.startsWith('+') || line.startsWith(' ')) {
+                diffPos += 1;
+                validLinesByFile.get(currentFile).add(rightLine);
+                diffPosByFile.get(currentFile).set(rightLine, diffPos);
+                if (currentHunk) currentHunk.add(rightLine);
+                rightLine += 1;
+              } else if (line.startsWith('-')) {
+                diffPos += 1;
+              } else if (line.startsWith('\\ No newline')) {
+                diffPos += 1;
+              }
+            }
+
+            const severityBadge = (sev) => {
+              switch ((sev || '').toLowerCase()) {
+                case 'critical': return '**🔴 Critical**';
+                case 'major': return '**🟠 Major**';
+                case 'minor': return '**🟡 Minor**';
+                case 'nitpick': return '**⚪ Nitpick**';
+                default: return '';
+              }
+            };
+
+            const formatCommentBody = (c) => {
+              const badge = severityBadge(c.severity);
+              let text = badge ? `${badge}\n\n${c.body.trim()}` : c.body.trim();
+              if (typeof c.suggestion === 'string' && c.suggestion.trim().length > 0) {
+                const suggestionCode = c.suggestion
+                  .replace(/^```[^\n]*\n/, '')
+                  .replace(/\n```$/, '')
+                  .replace(/\r\n/g, '\n');
+                text += `\n\n\`\`\`suggestion\n${suggestionCode}\n\`\`\``;
+              }
+              return `${text}\n\n${MARKER}`;
+            };
+
+            const sameHunk = (file, startLine, endLine) => {
+              const hunks = hunksByFile.get(file) || [];
+              return hunks.some(h => h.has(startLine) && h.has(endLine));
+            };
+
+            const rawComments = Array.isArray(review.comments)
+              ? review.comments.filter(c => c && typeof c.path === 'string' && Number.isInteger(c.line) && c.line > 0 && c.body)
               : [];
 
+            const inlineComments = [];
+            const outsideDiffComments = [];
+
+            for (const c of rawComments) {
+              const normalizedPath = c.path.replace(/^\.?\//, '');
+              const validLines = validLinesByFile.get(normalizedPath);
+              const hasSuggestion = typeof c.suggestion === 'string' && c.suggestion.trim().length > 0;
+
+              let targetLine = c.line;
+              if (validLines && !validLines.has(targetLine) && !hasSuggestion) {
+                // Snap non-suggestion comments within +/-2 lines if the model was slightly off.
+                for (const delta of [-1, 1, -2, 2]) {
+                  if (validLines.has(targetLine + delta)) {
+                    targetLine = targetLine + delta;
+                    break;
+                  }
+                }
+              }
+
+              if (validLines && validLines.has(targetLine)) {
+                const entry = {
+                  path: normalizedPath,
+                  line: targetLine,
+                  side: 'RIGHT',
+                  body: formatCommentBody(c)
+                };
+                if (
+                  Number.isInteger(c.start_line) &&
+                  c.start_line > 0 &&
+                  c.start_line < targetLine &&
+                  sameHunk(normalizedPath, c.start_line, targetLine)
+                ) {
+                  entry.start_line = c.start_line;
+                  entry.start_side = 'RIGHT';
+                }
+                inlineComments.push(entry);
+              } else {
+                outsideDiffComments.push({ ...c, path: normalizedPath });
+              }
+            }
+
+            let summaryBody = `${HEADER}\n\n${review.summary || 'No summary provided.'}`;
+            if (outsideDiffComments.length > 0) {
+              const notes = outsideDiffComments
+                .map(c => `- **${c.path}:${c.line}** ${severityBadge(c.severity)}: ${c.body}`)
+                .join('\n');
+              summaryBody += `\n\n#### Additional Notes (outside diff hunks)\n${notes}`;
+            }
+            summaryBody += `\n\n${MARKER}`;
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+
             if (context.eventName === 'pull_request') {
+              const pullNumber = context.payload.pull_request.number;
+              const commitId = context.payload.pull_request.head.sha;
+
+              // 1. Minimize previous Antigravity review summaries/comments as OUTDATED
+              //    and resolve previous Antigravity inline review threads.
+              try {
+                const existing = await github.graphql(`
+                  query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) {
+                      pullRequest(number: $number) {
+                        comments(last: 100) {
+                          nodes { id body isMinimized }
+                        }
+                        reviews(last: 100) {
+                          nodes { id body isMinimized }
+                        }
+                        reviewThreads(last: 100) {
+                          nodes {
+                            id
+                            isResolved
+                            isOutdated
+                            comments(first: 1) {
+                              nodes { id body isMinimized }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                `, { owner, repo, number: pullNumber });
+
+                const pr = existing.repository.pullRequest;
+                const isAgyComment = (body) =>
+                  typeof body === 'string' && (body.includes(MARKER) || body.includes(HEADER));
+
+                const minimizeOutdated = async (subjectId) => {
+                  try {
+                    await github.graphql(`
+                      mutation($id: ID!) {
+                        minimizeComment(input: { subjectId: $id, classifier: OUTDATED }) {
+                          minimizedComment { isMinimized }
+                        }
+                      }
+                    `, { id: subjectId });
+                  } catch (e) {
+                    core.info(`Could not minimize ${subjectId}: ${e.message}`);
+                  }
+                };
+
+                for (const c of pr.comments.nodes) {
+                  if (!c.isMinimized && isAgyComment(c.body)) {
+                    await minimizeOutdated(c.id);
+                  }
+                }
+                for (const r of pr.reviews.nodes) {
+                  if (!r.isMinimized && isAgyComment(r.body)) {
+                    await minimizeOutdated(r.id);
+                  }
+                }
+                for (const thread of pr.reviewThreads.nodes) {
+                  const first = thread.comments.nodes[0];
+                  if (!first || !isAgyComment(first.body)) continue;
+                  if (!thread.isResolved) {
+                    try {
+                      await github.graphql(`
+                        mutation($threadId: ID!) {
+                          resolveReviewThread(input: { threadId: $threadId }) {
+                            thread { isResolved }
+                          }
+                        }
+                      `, { threadId: thread.id });
+                    } catch (e) {
+                      core.info(`Could not resolve thread ${thread.id}: ${e.message}`);
+                    }
+                  }
+                  if (!first.isMinimized) {
+                    await minimizeOutdated(first.id);
+                  }
+                }
+              } catch (e) {
+                core.warning(`Failed to clean up prior review comments: ${e.message}`);
+              }
+
+              // 2. Post the new PR review with inline comments & commit suggestions.
               try {
                 await github.rest.pulls.createReview({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  pull_number: context.payload.pull_request.number,
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                  commit_id: commitId,
                   event: 'COMMENT',
-                  body: summary,
-                  comments: comments.map(c => ({
-                    path: c.path,
-                    line: c.line,
-                    side: 'RIGHT',
-                    body: c.body
-                  }))
+                  body: summaryBody,
+                  comments: inlineComments
                 });
               } catch (err) {
-                const details = comments.map(c => `- **${c.path}:${c.line}**: ${c.body}`).join('\n');
-                const fallbackBody = details ? `${summary}\n\n#### File Comments\n${details}` : summary;
-                await github.rest.issues.createComment({
-                  issue_number: context.payload.pull_request.number,
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  body: fallbackBody
+                core.warning(`Batch createReview failed (${err.message}); posting summary + individual inline comments.`);
+                const failedInline = [];
+                for (const ic of inlineComments) {
+                  try {
+                    await github.rest.pulls.createReviewComment({
+                      owner,
+                      repo,
+                      pull_number: pullNumber,
+                      commit_id: commitId,
+                      path: ic.path,
+                      line: ic.line,
+                      side: ic.side,
+                      ...(ic.start_line ? { start_line: ic.start_line, start_side: ic.start_side } : {}),
+                      body: ic.body
+                    });
+                  } catch (innerErr) {
+                    core.info(`Inline comment failed for ${ic.path}:${ic.line}: ${innerErr.message}`);
+                    failedInline.push(ic);
+                  }
+                }
+                let finalSummary = summaryBody;
+                if (failedInline.length > 0) {
+                  const extras = failedInline.map(c => `- **${c.path}:${c.line}**: ${c.body.replace(MARKER, '').trim()}`).join('\n');
+                  finalSummary = `${summaryBody.replace(MARKER, '')}\n\n#### Unplaced Inline Comments\n${extras}\n\n${MARKER}`;
+                }
+                await github.rest.pulls.createReview({
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                  commit_id: commitId,
+                  event: 'COMMENT',
+                  body: finalSummary
                 });
               }
             } else {
-              const details = comments.map(c => `- **${c.path}:${c.line}**: ${c.body}`).join('\n');
-              const body = details ? `${summary}\n\n#### File Comments\n${details}` : summary;
+              // Push event: post inline commit comments where diff position exists, plus summary.
+              for (const ic of inlineComments) {
+                const posMap = diffPosByFile.get(ic.path);
+                const position = posMap ? posMap.get(ic.line) : undefined;
+                if (position) {
+                  try {
+                    await github.rest.repos.createCommitComment({
+                      owner,
+                      repo,
+                      commit_sha: context.sha,
+                      path: ic.path,
+                      position,
+                      body: ic.body
+                    });
+                  } catch (e) {
+                    core.info(`Commit inline comment failed for ${ic.path}:${ic.line}: ${e.message}`);
+                  }
+                }
+              }
               await github.rest.repos.createCommitComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
+                owner,
+                repo,
                 commit_sha: context.sha,
-                body
+                body: summaryBody
               });
             }
